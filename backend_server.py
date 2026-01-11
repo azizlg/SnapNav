@@ -9,6 +9,7 @@ import sys
 import asyncio
 import base64
 import io
+import json
 from typing import Optional, Dict, Any
 from contextlib import asynccontextmanager
 
@@ -58,21 +59,30 @@ async def lifespan(app: FastAPI):
     
     # Initialize controller with visible window for demo
     from ai2thor.controller import Controller
+    import platform
+    
+    # Platform-specific settings for optimal Unity window visibility
+    platform_config = {}
+    if platform.system() == "Windows":
+        platform_config["platform"] = "CloudRendering"
+    
     controller = Controller(
         scene="FloorPlan1",
         gridSize=0.25,
         rotateStepDegrees=30,
         visibilityDistance=1.5,
-        width=1280,
-        height=720,
+        width=800,  # Optimized for faster frame processing
+        height=600,
         fieldOfView=90,
         agentMode="default",
         renderDepthImage=False,
         snapToGrid=False,
-        # Show Unity window for demo
-        headless=False,  # Make window visible
+        headless=False,  # Unity window visible from start
+        **platform_config
     )
     controller.step(action="Teleport", horizon=15)
+    
+    print("🎮 Unity window should now be visible!")
     
     print("✅ Agent ready!")
     
@@ -135,8 +145,97 @@ async def parse_command(command: str):
         }
 
 
-@app.websocket("/ws/navigate/{target_object}")
-async def websocket_navigate(websocket: WebSocket, target_object: str):
+@app.get("/preview_scene/{scene}")
+async def preview_scene(scene: str):
+    """Load a scene in Unity window for preview"""
+    try:
+        controller.reset(scene=scene)
+        controller.step(action="Teleport", horizon=15)
+        return {
+            "success": True,
+            "scene": scene,
+            "message": f"Scene {scene} loaded in Unity window"
+        }
+    except Exception as e:
+        return {
+            "success": False,
+            "error": str(e)
+        }
+
+
+@app.websocket("/ws/live_stream")
+async def websocket_live_stream(websocket: WebSocket):
+    """
+    WebSocket endpoint for continuous live scene streaming
+    Provides real-time view of Unity scene at ~30 FPS
+    """
+    await websocket.accept()
+    
+    try:
+        current_scene = "FloorPlan1"
+        
+        await websocket.send_json({
+            "type": "status",
+            "message": f"Live stream started - {current_scene}"
+        })
+        
+        while True:
+            try:
+                # Check if client sent a message (scene change request)
+                message = await asyncio.wait_for(
+                    websocket.receive_text(),
+                    timeout=0.01  # Non-blocking check
+                )
+                data = json.loads(message) if message else {}
+                
+                # Handle scene change
+                if data.get("action") == "change_scene":
+                    new_scene = data.get("scene")
+                    if new_scene:
+                        controller.reset(scene=new_scene)
+                        controller.step(action="Teleport", horizon=15)
+                        current_scene = new_scene
+                        await websocket.send_json({
+                            "type": "status",
+                            "message": f"Scene changed to {new_scene}"
+                        })
+            except asyncio.TimeoutError:
+                # No message received, continue streaming
+                pass
+            
+            # Get current frame
+            frame = controller.last_event.frame
+            
+            # Send frame
+            await websocket.send_json({
+                "type": "frame",
+                "data": frame_to_base64(frame),
+                "scene": current_scene
+            })
+            
+            # ~30 FPS
+            await asyncio.sleep(0.033)
+            
+    except WebSocketDisconnect:
+        print("Live stream client disconnected")
+    except Exception as e:
+        print(f"Live stream error: {e}")
+        try:
+            await websocket.send_json({
+                "type": "error",
+                "message": str(e)
+            })
+        except:
+            pass
+    finally:
+        try:
+            await websocket.close()
+        except:
+            pass
+
+
+@app.websocket("/ws/navigate/{target_object}/{scene}")
+async def websocket_navigate(websocket: WebSocket, target_object: str, scene: str = "FloorPlan1"):
     """
     WebSocket endpoint for real-time navigation
     
@@ -145,6 +244,10 @@ async def websocket_navigate(websocket: WebSocket, target_object: str):
     - Navigation steps
     - Agent actions
     - Success/failure status
+    
+    Args:
+        target_object: The object to find (e.g., "Apple", "Mug")
+        scene: The AI2-THOR scene to use (e.g., "FloorPlan1", "FloorPlan2", etc.)
     """
     await websocket.accept()
     
@@ -160,12 +263,12 @@ async def websocket_navigate(websocket: WebSocket, target_object: str):
         
         await websocket.send_json({
             "type": "status",
-            "message": f"Starting navigation to: {target_object}",
+            "message": f"Loading {scene} scene and navigating to: {target_object}",
             "step": "initializing"
         })
         
-        # Reset environment
-        controller.reset()
+        # Reset environment with specified scene
+        controller.reset(scene=scene)
         controller.step(action="Teleport", horizon=0)
         
         # Send initial frame
@@ -230,15 +333,14 @@ async def websocket_navigate(websocket: WebSocket, target_object: str):
                 action_idx = probs.argmax()
                 action = ACTIONS[action_idx]
             
-            # Send frame and action every 5 steps to reduce bandwidth
-            if step % 5 == 0 or step < 10:
-                await websocket.send_json({
-                    "type": "frame",
-                    "data": frame_to_base64(frame),
-                    "step": step,
-                    "action": action,
-                    "confidence": float(probs[action_idx])
-                })
+            # Send frame every step for real-time visualization
+            await websocket.send_json({
+                "type": "frame",
+                "data": frame_to_base64(frame),
+                "step": step,
+                "action": action,
+                "confidence": float(probs[action_idx])
+            })
             
             # Send action update
             await websocket.send_json({
@@ -276,8 +378,8 @@ async def websocket_navigate(websocket: WebSocket, target_object: str):
             prev_action = torch.tensor([action_idx], device=agent.device)
             mask = torch.tensor([1.0], device=agent.device)
             
-            # Allow frontend to process
-            await asyncio.sleep(0.1)
+            # Faster updates for real-time streaming (~30 FPS)
+            await asyncio.sleep(0.03)
         
         else:
             # Max steps reached
@@ -330,7 +432,7 @@ if __name__ == "__main__":
     print("=" * 60)
     print()
     print("Starting server on http://localhost:8000")
-    print("WebSocket endpoint: ws://localhost:8000/ws/navigate/{object}")
+    print("WebSocket endpoint: ws://localhost:8000/ws/navigate/{object}/{scene}")
     print()
     
     uvicorn.run(
